@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   update:
@@ -115,16 +116,26 @@ jobs:
         id: render
       - name: Check Ruby formula syntax
         run: ruby -c Formula/sealdrop.rb
-      - name: Commit and push formula update
+      - name: Open pull request for formula update
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.render.outputs.version }}
         run: |
           if git diff --quiet Formula/sealdrop.rb; then
             echo "Formula/sealdrop.rb already up to date at ${VERSION}."
             exit 0
           fi
+          BRANCH="bump/sealdrop-${VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
           git add Formula/sealdrop.rb
           git commit -m "sealdrop ${VERSION}"
-          git push origin main
+          git push --force-with-lease origin "$BRANCH"
+          if gh pr view "$BRANCH" >/dev/null 2>&1; then
+            echo "Pull request already exists for ${BRANCH}."
+          else
+            gh pr create --base main --head "$BRANCH" \
+              --title "sealdrop ${VERSION}" \
+              --body "Automated Homebrew formula update for SealDrop CLI v${VERSION}."
+          fi
