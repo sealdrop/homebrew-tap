@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check Ruby formula syntax
+        run: ruby -c Formula/sealdrop.rb
+      - name: Verify checksums and smoke-test Linux x64 binary
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          import re
+          import subprocess
+          import urllib.request
+
+          formula = pathlib.Path("Formula/sealdrop.rb").read_text(encoding="utf-8")
+          ver_match = re.search(r'^\s*version\s+"([^"]+)"', formula, re.MULTILINE)
+          if not ver_match:
+              raise SystemExit("ERROR: version not found in Formula/sealdrop.rb")
+          version = ver_match.group(1)
+
+          pairs = re.findall(
+              r'url\s+"(https://github\.com/sealdrop/sealdrop-cli/releases/download/v[^"]+/(sealdrop-[^"]+))",\s*using:\s*:nounzip\s*\n\s*sha256\s+"([0-9a-f]{64})"',
+              formula,
+          )
+          if len(pairs) != 3:
+              raise SystemExit(f"ERROR: expected 3 platform url/sha256 entries, found {len(pairs)}")
+
+          checksums_url = f"https://github.com/sealdrop/sealdrop-cli/releases/download/v{version}/checksums.txt"
+          checksums_text = urllib.request.urlopen(checksums_url).read().decode("utf-8")
+          expected = {}
+          for line in checksums_text.splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              digest, name = line.split()
+              expected[name] = digest
+
+          expected_assets = {
+              f"sealdrop-{version}-macos-arm64",
+              f"sealdrop-{version}-linux-arm64",
+              f"sealdrop-{version}-linux-x64",
+          }
+          seen_assets = set()
+          linux_x64_url = None
+          linux_x64_sha = None
+          for url, asset, sha in pairs:
+              if expected.get(asset) != sha:
+                  raise SystemExit(
+                      f"ERROR: checksum mismatch for {asset}: formula={sha} release={expected.get(asset)}"
+                  )
+              seen_assets.add(asset)
+              if asset == f"sealdrop-{version}-linux-x64":
+                  linux_x64_url = url
+                  linux_x64_sha = sha
+              print(f"OK checksum {asset}: {sha}")
+
+          if seen_assets != expected_assets:
+              raise SystemExit(f"ERROR: asset set mismatch: seen={sorted(seen_assets)} expected={sorted(expected_assets)}")
+
+          bin_path = pathlib.Path("/tmp/sealdrop-smoke")
+          urllib.request.urlretrieve(linux_x64_url, bin_path)
+          actual_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+          if actual_sha != linux_x64_sha:
+              raise SystemExit(f"ERROR: downloaded binary SHA-256 mismatch: {actual_sha} != {linux_x64_sha}")
+          bin_path.chmod(0o755)
+          out = subprocess.check_output([str(bin_path), "--version"], text=True).strip()
+          if out != version:
+              raise SystemExit(f"ERROR: smoke test version mismatch: got {out!r}, expected {version!r}")
+          print(f"OK smoke test: sealdrop --version => {out}")
+          PY

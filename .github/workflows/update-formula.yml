@@ -1,0 +1,130 @@
+name: Update formula
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: SealDrop CLI version without leading v (defaults to latest release)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Update Formula/sealdrop.rb from release checksums
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import urllib.request
+
+          version = os.environ.get("INPUT_VERSION", "").strip().lstrip("v")
+          if not version:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/sealdrop/sealdrop-cli/releases/latest",
+                  headers={"Accept": "application/vnd.github+json", "User-Agent": "sealdrop-homebrew-tap"},
+              )
+              release = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+              version = release["tag_name"].lstrip("v")
+
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              raise SystemExit(f"ERROR: invalid version: {version!r}")
+
+          checksums_url = f"https://github.com/sealdrop/sealdrop-cli/releases/download/v{version}/checksums.txt"
+          checksums_text = urllib.request.urlopen(checksums_url).read().decode("utf-8")
+          checksums = {}
+          for line in checksums_text.splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              digest, name = line.split()
+              checksums[name] = digest
+
+          required = {
+              "macos": f"sealdrop-{version}-macos-arm64",
+              "linux_arm": f"sealdrop-{version}-linux-arm64",
+              "linux_x64": f"sealdrop-{version}-linux-x64",
+          }
+          missing = [asset for asset in required.values() if asset not in checksums]
+          if missing:
+              raise SystemExit(f"ERROR: missing required assets in v{version} checksums.txt: {missing}")
+
+          formula = f'''class Sealdrop < Formula
+            desc "End-to-end encrypted file transfers from the terminal"
+            homepage "https://sealdrop.io"
+            version "{version}"
+            license "MIT"
+
+            on_macos do
+              depends_on arch: :arm64
+              url "https://github.com/sealdrop/sealdrop-cli/releases/download/v{version}/{required["macos"]}", using: :nounzip
+              sha256 "{checksums[required["macos"]]}"
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/sealdrop/sealdrop-cli/releases/download/v{version}/{required["linux_arm"]}", using: :nounzip
+                sha256 "{checksums[required["linux_arm"]]}"
+              end
+              on_intel do
+                url "https://github.com/sealdrop/sealdrop-cli/releases/download/v{version}/{required["linux_x64"]}", using: :nounzip
+                sha256 "{checksums[required["linux_x64"]]}"
+              end
+            end
+
+            def install
+              binary = if OS.mac?
+                "sealdrop-#{{version}}-macos-arm64"
+              elsif Hardware::CPU.arm?
+                "sealdrop-#{{version}}-linux-arm64"
+              else
+                "sealdrop-#{{version}}-linux-x64"
+              end
+              bin.install binary => "sealdrop"
+            end
+
+            def caveats
+              <<~EOS
+                To upgrade a Homebrew-managed SealDrop installation, run:
+                  brew upgrade sealdrop
+
+                Intel macOS users should install via npm (Node.js 22+):
+                  npm install --global @sealdrop/cli
+              EOS
+            end
+
+            test do
+              assert_equal version.to_s, shell_output("#{{bin}}/sealdrop --version").strip
+            end
+          end
+          '''
+          pathlib.Path("Formula/sealdrop.rb").write_text(formula, encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+          print(f"Updated Formula/sealdrop.rb to {version}")
+          PY
+        id: render
+      - name: Check Ruby formula syntax
+        run: ruby -c Formula/sealdrop.rb
+      - name: Commit and push formula update
+        env:
+          VERSION: ${{ steps.render.outputs.version }}
+        run: |
+          if git diff --quiet Formula/sealdrop.rb; then
+            echo "Formula/sealdrop.rb already up to date at ${VERSION}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/sealdrop.rb
+          git commit -m "sealdrop ${VERSION}"
+          git push origin main
